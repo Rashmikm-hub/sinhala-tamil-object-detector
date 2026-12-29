@@ -23,12 +23,6 @@ OUTPUT_DIR = "outputs"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 model = YOLO("yolov8s.pt")
-FACE_CASCADE = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
-)
-EYE_GLASSES_CASCADE = cv2.CascadeClassifier(
-    cv2.data.haarcascades + "haarcascade_eye_tree_eyeglasses.xml"
-)
 
 
 def fix_and_resize_image(raw_bytes):
@@ -181,7 +175,7 @@ def detect_hair_color(bgr_person_crop, lang):
 
 
 def detect_glasses(bgr_person_crop, lang):
-    """Detect glasses by finding the actual face first, then checking the eye bridge for dark frames."""
+    """Lightweight glasses check compatible with opencv-python-headless (no CascadeClassifier)."""
     txt = UI_TEXT[lang]
     if bgr_person_crop.size == 0:
         return txt["glasses_no"]
@@ -189,40 +183,24 @@ def detect_glasses(bgr_person_crop, lang):
     gray = cv2.cvtColor(bgr_person_crop, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape[:2]
 
-    # Search for a face only in the top half of the person box
-    upper = gray[:max(int(h * 0.50), 20), :]
-    faces = FACE_CASCADE.detectMultiScale(
-        upper, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30)
-    )
-
-    if len(faces) == 0:
-        return txt["glasses_no"]
-
-    # Pick the largest detected face
-    fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
-    face_gray = upper[fy:fy + fh, fx:fx + fw]
-
-    # Focus on the eye band (20% to 52% down the face)
-    eye_band = face_gray[int(fh * 0.20):int(fh * 0.52), int(fw * 0.08):int(fw * 0.92)]
+    # Focus on the eye band near the top of the person crop
+    eye_band = gray[int(h * 0.08):int(h * 0.26), int(w * 0.24):int(w * 0.76)]
+    cheek_ref = gray[int(h * 0.24):int(h * 0.34), int(w * 0.30):int(w * 0.70)]
     if eye_band.size == 0:
         return txt["glasses_no"]
 
-    # Compare the nose-bridge strip (between eyes) against the forehead/cheek skin
     eh, ew = eye_band.shape[:2]
-    bridge = eye_band[:, int(ew * 0.40):int(ew * 0.60)]
-    cheeks = face_gray[int(fh * 0.55):int(fh * 0.75), int(fw * 0.20):int(fw * 0.80)]
+    bridge = eye_band[:, int(ew * 0.38):int(ew * 0.62)]
+    skin_ref = float(np.median(cheek_ref)) if cheek_ref.size > 0 else float(np.median(eye_band))
 
-    skin_ref = float(np.median(cheeks)) if cheeks.size > 0 else float(np.median(eye_band))
     bridge_dark_ratio = float(np.mean(bridge < (skin_ref * 0.62))) if bridge.size > 0 else 0.0
-
-    # Check horizontal rim edges across the eye band
     horiz = np.abs(cv2.Sobel(eye_band, cv2.CV_64F, 0, 1, ksize=3))
     rim_score = float(np.mean(horiz))
 
-    # Also run the glasses-aware eye cascade as supporting evidence
-    eyes = EYE_GLASSES_CASCADE.detectMultiScale(eye_band, scaleFactor=1.08, minNeighbors=3)
+    edges = cv2.Canny(eye_band, 55, 145)
+    edge_density = float(np.mean(edges > 0))
 
-    if (bridge_dark_ratio > 0.16 and rim_score > 14.0) or (len(eyes) >= 2 and rim_score > 20.0):
+    if bridge_dark_ratio > 0.16 and rim_score > 16.0 and edge_density > 0.055:
         return txt["glasses_yes"]
 
     return txt["glasses_no"]
