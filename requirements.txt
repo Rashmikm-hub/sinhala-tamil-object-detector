@@ -4,3 +4,4 @@ opencv-python-headless
 pillow
 imagehash
 numpy
+git+https://github.com/ultralytics/CLIP.git
