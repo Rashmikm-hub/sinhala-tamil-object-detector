@@ -52,14 +52,17 @@ def _hsv_pixel_to_color_key(h, s, v):
     """Map a single HSV pixel (OpenCV scale: H 0-179, S 0-255, V 0-255) to a color key."""
     if v < 52:
         return "black"
-    if s < 42:
-        if v > 190:
+    # Only treat as white/gray when saturation is genuinely low
+    if s < 28:
+        if v > 195:
             return "white"
         if v > 80:
             return "gray"
         return "black"
 
-    # Colored pixels
+    # Colored pixels (catch soft/pastel pink & peach first)
+    if (h < 18 or h >= 158) and v > 155 and s < 140:
+        return "pink"
     if h < 9 or h >= 170:
         return "red"
     if h < 22:
@@ -67,7 +70,6 @@ def _hsv_pixel_to_color_key(h, s, v):
     if h < 36:
         return "yellow"
     if h < 85:
-        # Very dark/low-saturation greenish tones in indoor lighting are often dark blue/navy or black
         if v < 85 and s < 90:
             return "blue"
         return "green"
@@ -127,19 +129,19 @@ def detect_dress_pattern(bgr_crop, lang):
         return PATTERN_LABELS["plain"][lang]
 
     gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
+    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
     gray = clahe.apply(gray)
 
-    edges = cv2.Canny(gray, 35, 110)
+    edges = cv2.Canny(gray, 55, 140)
     edge_density = float(np.mean(edges > 0))
     std_dev = float(np.std(gray))
 
     grad_x = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3))))
     grad_y = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3))))
 
-    if edge_density < 0.025 and std_dev < 32:
+    if edge_density < 0.065 and std_dev < 42:
         key = "plain"
-    elif (grad_x > grad_y * 1.55) or (grad_y > grad_x * 1.55):
+    elif (grad_x > grad_y * 2.2) or (grad_y > grad_x * 2.2):
         key = "striped"
     else:
         key = "patterned"
@@ -179,19 +181,16 @@ def detect_glasses(bgr_person_crop, lang):
         return txt["glasses_no"]
     gray = cv2.cvtColor(bgr_person_crop, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape[:2]
-    eye_roi = gray[int(h * 0.16):int(h * 0.46), int(w * 0.18):int(w * 0.82)]
+    eye_roi = gray[int(h * 0.14):int(h * 0.34), int(w * 0.22):int(w * 0.78)]
     if eye_roi.size == 0:
         return txt["glasses_no"]
 
-    edges = cv2.Canny(eye_roi, 40, 120)
+    edges = cv2.Canny(eye_roi, 60, 150)
     edge_density = float(np.mean(edges > 0))
-    bright_spots = float(np.mean(eye_roi > 205))
-
-    # Horizontal gradient catches glasses rims across the eyes
     horiz = np.abs(cv2.Sobel(eye_roi, cv2.CV_64F, 0, 1, ksize=3))
     rim_score = float(np.mean(horiz))
 
-    if edge_density > 0.04 or bright_spots > 0.015 or rim_score > 16.0:
+    if edge_density > 0.085 and rim_score > 20.0:
         return txt["glasses_yes"]
     return txt["glasses_no"]
 
@@ -311,10 +310,10 @@ def analyze_image(raw_bytes, filename, lang, history):
         }
 
         if en_name == "person":
-            ty1 = min(max(y1 + int(bh * 0.65), 0), img_h)
-            ty2 = min(max(y1 + int(bh * 0.96), 0), img_h)
-            tx1 = min(max(x1 + int(bw * 0.18), 0), img_w)
-            tx2 = min(max(x2 - int(bw * 0.18), 0), img_w)
+            ty1 = min(max(y1 + int(bh * 0.35), 0), img_h)
+            ty2 = min(max(y1 + int(bh * 0.68), 0), img_h)
+            tx1 = min(max(x1 + int(bw * 0.22), 0), img_w)
+            tx2 = min(max(x2 - int(bw * 0.22), 0), img_w)
             dress_crop = cv_img[ty1:ty2, tx1:tx2]
             obj_info["dress_color"] = detect_dominant_color(dress_crop, lang, ignore_skin=True)
             obj_info["color"] = obj_info["dress_color"]
