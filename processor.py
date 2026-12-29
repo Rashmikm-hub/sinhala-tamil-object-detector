@@ -8,7 +8,7 @@ import cv2
 import imagehash
 import numpy as np
 from PIL import Image, ImageDraw, ImageFont, ImageOps
-from ultralytics import YOLO
+from ultralytics import YOLOWorld
 
 from labels import (
     COLOR_LABELS,
@@ -22,7 +22,10 @@ from labels import (
 OUTPUT_DIR = "outputs"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
-model = YOLO("yolov8s.pt")
+# Use YOLO-World so we can detect trees, plants, nature, animals, and everyday objects
+model = YOLOWorld("yolov8s-worldv2.pt")
+CUSTOM_CLASSES = list(OBJECT_LABELS.keys())
+model.set_classes(CUSTOM_CLASSES)
 
 
 def fix_and_resize_image(raw_bytes):
@@ -175,7 +178,6 @@ def detect_hair_color(bgr_person_crop, lang):
 
 
 def detect_glasses(bgr_person_crop, lang):
-    """Lightweight glasses check compatible with opencv-python-headless (no CascadeClassifier)."""
     txt = UI_TEXT[lang]
     if bgr_person_crop.size == 0:
         return txt["glasses_no"]
@@ -183,7 +185,6 @@ def detect_glasses(bgr_person_crop, lang):
     gray = cv2.cvtColor(bgr_person_crop, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape[:2]
 
-    # Focus on the eye band near the top of the person crop
     eye_band = gray[int(h * 0.08):int(h * 0.26), int(w * 0.24):int(w * 0.76)]
     cheek_ref = gray[int(h * 0.24):int(h * 0.34), int(w * 0.30):int(w * 0.70)]
     if eye_band.size == 0:
@@ -289,13 +290,14 @@ def analyze_image(raw_bytes, filename, lang, history):
     if dup_type == "near":
         warnings.insert(0, txt["warn_near_dup"])
 
-    results = model.predict(cv_img, conf=0.45, iou=0.45, verbose=False)[0]
+    # Lowered conf to 0.25 so trees, cats, and outdoor objects are caught reliably
+    results = model.predict(cv_img, conf=0.25, iou=0.45, verbose=False)[0]
 
     counts = {}
     objects = []
     for box in results.boxes:
         cls_id = int(box.cls[0])
-        en_name = model.names[cls_id]
+        en_name = CUSTOM_CLASSES[cls_id]
         native_name = OBJECT_LABELS.get(en_name, {}).get(lang, txt["fallback_label"])
         counts[native_name] = counts.get(native_name, 0) + 1
         idx = counts[native_name]
