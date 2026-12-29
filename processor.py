@@ -23,6 +23,12 @@ OUTPUT_DIR = "outputs"
 os.makedirs(OUTPUT_DIR, exist_ok=True)
 
 model = YOLO("yolov8s.pt")
+FACE_CASCADE = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_frontalface_default.xml"
+)
+EYE_GLASSES_CASCADE = cv2.CascadeClassifier(
+    cv2.data.haarcascades + "haarcascade_eye_tree_eyeglasses.xml"
+)
 
 
 def fix_and_resize_image(raw_bytes):
@@ -52,16 +58,14 @@ def _hsv_pixel_to_color_key(h, s, v):
     """Map a single HSV pixel (OpenCV scale: H 0-179, S 0-255, V 0-255) to a color key."""
     if v < 52:
         return "black"
-    # Only treat as white/gray when saturation is genuinely low
-    if s < 28:
-        if v > 195:
+    if s < 20:
+        if v > 200:
             return "white"
         if v > 80:
             return "gray"
         return "black"
 
-    # Colored pixels (catch soft/pastel pink & peach first)
-    if (h < 18 or h >= 158) and v > 155 and s < 140:
+    if (h < 16 or h >= 158) and v > 140 and s >= 18 and s < 145:
         return "pink"
     if h < 9 or h >= 170:
         return "red"
@@ -84,7 +88,6 @@ def detect_dominant_color(bgr_crop, lang, ignore_skin=False, prefer_dark=False):
     if bgr_crop.size == 0:
         return COLOR_LABELS["black"][lang] if prefer_dark else COLOR_LABELS["gray"][lang]
 
-    # Mild blur removes pixel noise and polka-dot mixing
     smooth = cv2.GaussianBlur(bgr_crop, (5, 5), 0)
     hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
@@ -94,14 +97,12 @@ def detect_dominant_color(bgr_crop, lang, ignore_skin=False, prefer_dark=False):
         ycrcb = cv2.cvtColor(smooth, cv2.COLOR_BGR2YCrCb)
         cr = ycrcb[:, :, 1]
         cb = ycrcb[:, :, 2]
-        skin_mask = (cr >= 133) & (cr <= 173) & (cb >= 77) & (cb <= 127)
+        skin_mask = (cr >= 138) & (cr <= 170) & (cb >= 80) & (cb <= 122)
         valid_mask &= ~skin_mask
 
     if prefer_dark:
-        # Filter out bright wall/ceiling background behind the head
         valid_mask &= (v < 95)
 
-    # Ignore extreme specular glare unless the whole crop is bright
     non_glare = valid_mask & (v < 245)
     if np.sum(non_glare) > 40:
         valid_mask = non_glare
@@ -113,7 +114,6 @@ def detect_dominant_color(bgr_crop, lang, ignore_skin=False, prefer_dark=False):
     ss = s[valid_mask]
     vs = v[valid_mask]
 
-    # Sample evenly for speed if the crop is large
     step = max(1, len(hs) // 1500)
     votes = {}
     for hi, si, vi in zip(hs[::step], ss[::step], vs[::step]):
@@ -129,19 +129,24 @@ def detect_dress_pattern(bgr_crop, lang):
         return PATTERN_LABELS["plain"][lang]
 
     gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
-    clahe = cv2.createCLAHE(clipLimit=2.0, tileGridSize=(4, 4))
-    gray = clahe.apply(gray)
+    mean_val = float(np.mean(gray))
 
-    edges = cv2.Canny(gray, 55, 140)
+    if mean_val >= 65:
+        clahe = cv2.createCLAHE(clipLimit=1.8, tileGridSize=(4, 4))
+        gray_proc = clahe.apply(gray)
+    else:
+        gray_proc = cv2.GaussianBlur(gray, (3, 3), 0)
+
+    edges = cv2.Canny(gray_proc, 55, 140)
     edge_density = float(np.mean(edges > 0))
-    std_dev = float(np.std(gray))
+    std_dev = float(np.std(gray_proc))
 
-    grad_x = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3))))
-    grad_y = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3))))
+    grad_x = float(np.mean(np.abs(cv2.Sobel(gray_proc, cv2.CV_64F, 1, 0, ksize=3))))
+    grad_y = float(np.mean(np.abs(cv2.Sobel(gray_proc, cv2.CV_64F, 0, 1, ksize=3))))
 
-    if edge_density < 0.065 and std_dev < 42:
+    if edge_density < 0.055 and std_dev < 40:
         key = "plain"
-    elif (grad_x > grad_y * 2.2) or (grad_y > grad_x * 2.2):
+    elif (grad_x > grad_y * 2.4) or (grad_y > grad_x * 2.4):
         key = "striped"
     else:
         key = "patterned"
@@ -171,27 +176,55 @@ def detect_hair_color(bgr_person_crop, lang):
     if bgr_person_crop.size == 0:
         return COLOR_LABELS["black"][lang]
     h, w = bgr_person_crop.shape[:2]
-    hair_crop = bgr_person_crop[int(h * 0.04):max(int(h * 0.24), 2), int(w * 0.24):int(w * 0.76)]
+    hair_crop = bgr_person_crop[int(h * 0.02):max(int(h * 0.22), 2), int(w * 0.24):int(w * 0.76)]
     return detect_dominant_color(hair_crop, lang, ignore_skin=True, prefer_dark=True)
 
 
 def detect_glasses(bgr_person_crop, lang):
+    """Detect glasses by finding the actual face first, then checking the eye bridge for dark frames."""
     txt = UI_TEXT[lang]
     if bgr_person_crop.size == 0:
         return txt["glasses_no"]
+
     gray = cv2.cvtColor(bgr_person_crop, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape[:2]
-    eye_roi = gray[int(h * 0.14):int(h * 0.34), int(w * 0.22):int(w * 0.78)]
-    if eye_roi.size == 0:
+
+    # Search for a face only in the top half of the person box
+    upper = gray[:max(int(h * 0.50), 20), :]
+    faces = FACE_CASCADE.detectMultiScale(
+        upper, scaleFactor=1.1, minNeighbors=4, minSize=(30, 30)
+    )
+
+    if len(faces) == 0:
         return txt["glasses_no"]
 
-    edges = cv2.Canny(eye_roi, 60, 150)
-    edge_density = float(np.mean(edges > 0))
-    horiz = np.abs(cv2.Sobel(eye_roi, cv2.CV_64F, 0, 1, ksize=3))
+    # Pick the largest detected face
+    fx, fy, fw, fh = max(faces, key=lambda b: b[2] * b[3])
+    face_gray = upper[fy:fy + fh, fx:fx + fw]
+
+    # Focus on the eye band (20% to 52% down the face)
+    eye_band = face_gray[int(fh * 0.20):int(fh * 0.52), int(fw * 0.08):int(fw * 0.92)]
+    if eye_band.size == 0:
+        return txt["glasses_no"]
+
+    # Compare the nose-bridge strip (between eyes) against the forehead/cheek skin
+    eh, ew = eye_band.shape[:2]
+    bridge = eye_band[:, int(ew * 0.40):int(ew * 0.60)]
+    cheeks = face_gray[int(fh * 0.55):int(fh * 0.75), int(fw * 0.20):int(fw * 0.80)]
+
+    skin_ref = float(np.median(cheeks)) if cheeks.size > 0 else float(np.median(eye_band))
+    bridge_dark_ratio = float(np.mean(bridge < (skin_ref * 0.62))) if bridge.size > 0 else 0.0
+
+    # Check horizontal rim edges across the eye band
+    horiz = np.abs(cv2.Sobel(eye_band, cv2.CV_64F, 0, 1, ksize=3))
     rim_score = float(np.mean(horiz))
 
-    if edge_density > 0.085 and rim_score > 20.0:
+    # Also run the glasses-aware eye cascade as supporting evidence
+    eyes = EYE_GLASSES_CASCADE.detectMultiScale(eye_band, scaleFactor=1.08, minNeighbors=3)
+
+    if (bridge_dark_ratio > 0.16 and rim_score > 14.0) or (len(eyes) >= 2 and rim_score > 20.0):
         return txt["glasses_yes"]
+
     return txt["glasses_no"]
 
 
@@ -310,10 +343,10 @@ def analyze_image(raw_bytes, filename, lang, history):
         }
 
         if en_name == "person":
-            ty1 = min(max(y1 + int(bh * 0.35), 0), img_h)
+            ty1 = min(max(y1 + int(bh * 0.36), 0), img_h)
             ty2 = min(max(y1 + int(bh * 0.68), 0), img_h)
-            tx1 = min(max(x1 + int(bw * 0.22), 0), img_w)
-            tx2 = min(max(x2 - int(bw * 0.22), 0), img_w)
+            tx1 = min(max(x1 + int(bw * 0.24), 0), img_w)
+            tx2 = min(max(x2 - int(bw * 0.24), 0), img_w)
             dress_crop = cv_img[ty1:ty2, tx1:tx2]
             obj_info["dress_color"] = detect_dominant_color(dress_crop, lang, ignore_skin=True)
             obj_info["color"] = obj_info["dress_color"]
