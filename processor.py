@@ -48,83 +48,98 @@ def check_duplicate(raw_bytes, pil_img, history):
     return None, None, None
 
 
+def _hsv_pixel_to_color_key(h, s, v):
+    """Map a single HSV pixel (OpenCV scale: H 0-179, S 0-255, V 0-255) to a color key."""
+    if v < 52:
+        return "black"
+    if s < 42:
+        if v > 190:
+            return "white"
+        if v > 80:
+            return "gray"
+        return "black"
+
+    # Colored pixels
+    if h < 9 or h >= 170:
+        return "red"
+    if h < 22:
+        return "brown" if v < 140 else "orange"
+    if h < 36:
+        return "yellow"
+    if h < 85:
+        # Very dark/low-saturation greenish tones in indoor lighting are often dark blue/navy or black
+        if v < 85 and s < 90:
+            return "blue"
+        return "green"
+    if h < 135:
+        return "blue"
+    if h < 158:
+        return "purple"
+    return "pink"
+
+
 def detect_dominant_color(bgr_crop, lang, ignore_skin=False, prefer_dark=False):
     if bgr_crop.size == 0:
         return COLOR_LABELS["black"][lang] if prefer_dark else COLOR_LABELS["gray"][lang]
 
-    hsv = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2HSV)
+    # Mild blur removes pixel noise and polka-dot mixing
+    smooth = cv2.GaussianBlur(bgr_crop, (5, 5), 0)
+    hsv = cv2.cvtColor(smooth, cv2.COLOR_BGR2HSV)
     h, s, v = cv2.split(hsv)
 
     valid_mask = np.ones(h.shape, dtype=bool)
     if ignore_skin:
-        ycrcb = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2YCrCb)
+        ycrcb = cv2.cvtColor(smooth, cv2.COLOR_BGR2YCrCb)
         cr = ycrcb[:, :, 1]
         cb = ycrcb[:, :, 2]
         skin_mask = (cr >= 133) & (cr <= 173) & (cb >= 77) & (cb <= 127)
         valid_mask &= ~skin_mask
 
     if prefer_dark:
-        # For hair, ignore bright wall/background pixels
-        valid_mask &= (v < 110)
+        # Filter out bright wall/ceiling background behind the head
+        valid_mask &= (v < 95)
 
-    if np.sum(valid_mask) > 30:
-        h = h[valid_mask]
-        s = s[valid_mask]
-        v = v[valid_mask]
+    # Ignore extreme specular glare unless the whole crop is bright
+    non_glare = valid_mask & (v < 245)
+    if np.sum(non_glare) > 40:
+        valid_mask = non_glare
 
-    mean_v = float(np.mean(v))
-    mean_s = float(np.mean(s))
+    if np.sum(valid_mask) < 25:
+        valid_mask = np.ones(h.shape, dtype=bool)
 
-    if mean_v < 55:
-        key = "black"
-    elif mean_s < 45 and mean_v > 180:
-        key = "white"
-    elif mean_s < 45:
-        key = "gray"
-    else:
-        mask = (s > 35) & (v > 25)
-        if np.any(mask):
-            median_h = float(np.median(h[mask]))
-            median_v = float(np.median(v[mask]))
-        else:
-            median_h = float(np.median(h))
-            median_v = mean_v
+    hs = h[valid_mask]
+    ss = s[valid_mask]
+    vs = v[valid_mask]
 
-        if median_h < 10 or median_h >= 170:
-            key = "red"
-        elif median_h < 22:
-            key = "brown" if median_v < 130 else "orange"
-        elif median_h < 35:
-            key = "yellow"
-        elif median_h < 85:
-            key = "green"
-        elif median_h < 135:
-            key = "blue"
-        elif median_h < 155:
-            key = "purple"
-        else:
-            key = "pink"
+    # Sample evenly for speed if the crop is large
+    step = max(1, len(hs) // 1500)
+    votes = {}
+    for hi, si, vi in zip(hs[::step], ss[::step], vs[::step]):
+        ckey = _hsv_pixel_to_color_key(int(hi), int(si), int(vi))
+        votes[ckey] = votes.get(ckey, 0) + 1
 
-    return COLOR_LABELS[key][lang]
+    best_key = max(votes, key=votes.get)
+    return COLOR_LABELS[best_key][lang]
 
 
 def detect_dress_pattern(bgr_crop, lang):
-    if bgr_crop.size == 0 or min(bgr_crop.shape[:2]) < 15:
+    if bgr_crop.size == 0 or min(bgr_crop.shape[:2]) < 16:
         return PATTERN_LABELS["plain"][lang]
 
     gray = cv2.cvtColor(bgr_crop, cv2.COLOR_BGR2GRAY)
-    # Enhance local contrast so polka dots & small prints stand out
     clahe = cv2.createCLAHE(clipLimit=2.5, tileGridSize=(4, 4))
     gray = clahe.apply(gray)
-    edges = cv2.Canny(gray, 40, 120)
+
+    edges = cv2.Canny(gray, 35, 110)
     edge_density = float(np.mean(edges > 0))
+    std_dev = float(np.std(gray))
 
     grad_x = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_64F, 1, 0, ksize=3))))
     grad_y = float(np.mean(np.abs(cv2.Sobel(gray, cv2.CV_64F, 0, 1, ksize=3))))
 
-    if edge_density < 0.03:
+    if edge_density < 0.025 and std_dev < 32:
         key = "plain"
-    elif (grad_x > grad_y * 1.45) or (grad_y > grad_x * 1.45):
+    elif (grad_x > grad_y * 1.55) or (grad_y > grad_x * 1.55):
         key = "striped"
     else:
         key = "patterned"
@@ -154,7 +169,7 @@ def detect_hair_color(bgr_person_crop, lang):
     if bgr_person_crop.size == 0:
         return COLOR_LABELS["black"][lang]
     h, w = bgr_person_crop.shape[:2]
-    hair_crop = bgr_person_crop[0:max(int(h * 0.25), 1), int(w * 0.22):int(w * 0.78)]
+    hair_crop = bgr_person_crop[int(h * 0.04):max(int(h * 0.24), 2), int(w * 0.24):int(w * 0.76)]
     return detect_dominant_color(hair_crop, lang, ignore_skin=True, prefer_dark=True)
 
 
@@ -164,16 +179,19 @@ def detect_glasses(bgr_person_crop, lang):
         return txt["glasses_no"]
     gray = cv2.cvtColor(bgr_person_crop, cv2.COLOR_BGR2GRAY)
     h, w = gray.shape[:2]
-    eye_roi = gray[int(h * 0.16):int(h * 0.48), int(w * 0.18):int(w * 0.82)]
+    eye_roi = gray[int(h * 0.16):int(h * 0.46), int(w * 0.18):int(w * 0.82)]
     if eye_roi.size == 0:
         return txt["glasses_no"]
 
-    # Lowered thresholds to reliably catch glasses frames & lens reflections
-    edges = cv2.Canny(eye_roi, 45, 130)
+    edges = cv2.Canny(eye_roi, 40, 120)
     edge_density = float(np.mean(edges > 0))
-    bright_spots = float(np.mean(eye_roi > 200))
+    bright_spots = float(np.mean(eye_roi > 205))
 
-    if edge_density > 0.045 or bright_spots > 0.015:
+    # Horizontal gradient catches glasses rims across the eyes
+    horiz = np.abs(cv2.Sobel(eye_roi, cv2.CV_64F, 0, 1, ksize=3))
+    rim_score = float(np.mean(horiz))
+
+    if edge_density > 0.04 or bright_spots > 0.015 or rim_score > 16.0:
         return txt["glasses_yes"]
     return txt["glasses_no"]
 
@@ -231,13 +249,13 @@ def draw_native_boxes(pil_img, objects, lang):
         x1, y1, x2, y2 = obj["box"]
         color_txt = obj.get("color", "")
         label_text = f"{obj['label']} {obj['index']} ({color_txt})" if color_txt else f"{obj['label']} {obj['index']}"
-        draw.rectangle([x1, y1, x2, y2], outline=(16, 185, 129), width=3)
+        draw.rectangle([x1, y1, x2, y2], outline=(99, 102, 241), width=3)
 
         bbox = draw.textbbox((x1, y1), label_text, font=font)
         text_w = bbox[2] - bbox[0]
         text_h = bbox[3] - bbox[1]
         bg_y1 = max(0, y1 - text_h - 8)
-        draw.rectangle([x1, bg_y1, x1 + text_w + 12, bg_y1 + text_h + 6], fill=(5, 150, 105))
+        draw.rectangle([x1, bg_y1, x1 + text_w + 12, bg_y1 + text_h + 6], fill=(79, 70, 229))
         draw.text((x1 + 6, bg_y1 + 2), label_text, font=font, fill=(255, 255, 255))
 
     return pil_img
@@ -277,10 +295,10 @@ def analyze_image(raw_bytes, filename, lang, history):
 
         bw = max(x2 - x1, 1)
         bh = max(y2 - y1, 1)
-        cx1 = min(max(x1 + int(bw * 0.15), 0), img_w)
-        cx2 = min(max(x2 - int(bw * 0.15), 0), img_w)
-        cy1 = min(max(y1 + int(bh * 0.15), 0), img_h)
-        cy2 = min(max(y2 - int(bh * 0.15), 0), img_h)
+        cx1 = min(max(x1 + int(bw * 0.20), 0), img_w)
+        cx2 = min(max(x2 - int(bw * 0.20), 0), img_w)
+        cy1 = min(max(y1 + int(bh * 0.20), 0), img_h)
+        cy2 = min(max(y2 - int(bh * 0.20), 0), img_h)
         obj_crop = cv_img[cy1:cy2, cx1:cx2]
 
         obj_info = {
@@ -293,10 +311,10 @@ def analyze_image(raw_bytes, filename, lang, history):
         }
 
         if en_name == "person":
-            ty1 = min(max(y1 + int(bh * 0.68), 0), img_h)
-            ty2 = min(max(y1 + int(bh * 0.98), 0), img_h)
-            tx1 = min(max(x1 + int(bw * 0.15), 0), img_w)
-            tx2 = min(max(x2 - int(bw * 0.15), 0), img_w)
+            ty1 = min(max(y1 + int(bh * 0.65), 0), img_h)
+            ty2 = min(max(y1 + int(bh * 0.96), 0), img_h)
+            tx1 = min(max(x1 + int(bw * 0.18), 0), img_w)
+            tx2 = min(max(x2 - int(bw * 0.18), 0), img_w)
             dress_crop = cv_img[ty1:ty2, tx1:tx2]
             obj_info["dress_color"] = detect_dominant_color(dress_crop, lang, ignore_skin=True)
             obj_info["color"] = obj_info["dress_color"]
